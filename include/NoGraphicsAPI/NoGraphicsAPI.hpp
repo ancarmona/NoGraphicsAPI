@@ -957,7 +957,10 @@ void set_sampler_descriptor_heap(CommandBuffer* commands, SamplerDescriptorHeap*
 // Texture aliasing uses overlapping placements in one TextureHeap; no creation flag is required.
 // Synchronize prior storage accesses and make their writes available with barriers or timeline waits first; these do not initialize metadata.
 // Discards contents; clear or overwrite before reading. Orders initialization before subsequent texture accesses on this queue.
-void initialize_texture(CommandBuffer* commands, Texture* texture) noexcept;
+// Scoped (before or after not all_commands): the initialization waits only for the before stages, making before_access writes
+// available, and only the after stages wait for it; it is recorded with the next flushed barriers instead of draining the queue.
+void initialize_texture(CommandBuffer* commands, Texture* texture, Stage before = Stage::all_commands, Access before_access = Access::none,
+    Stage after = Stage::all_commands) noexcept;
 // An external texture (create_external_texture) at the start of its use in a command buffer: it discards the contents (the image
 // may be in any layout, such as an OpenXR swapchain image after xrWaitSwapchainImage) and orders the transition after every
 // earlier command of the queue.

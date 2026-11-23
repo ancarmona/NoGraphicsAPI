@@ -708,6 +708,8 @@ struct CommandBuffer
     bool statistics_active = false;
     VkMemoryBarrier2 pending_barrier{};
     VkImageMemoryBarrier2 acquire_barrier{};
+    VkImageMemoryBarrier2 pending_initializations[8]{};
+    uint32 pending_initialization_count = 0;
     Swapchain* swapchain = nullptr;
     bool submitted = false;
     bool has_epilogue = false;
@@ -1655,17 +1657,22 @@ void record_image_barriers(VkCommandBuffer command_buffer, Span<const VkImageMem
 
 void flush_barriers(CommandBuffer* commands) noexcept
 {
-    if (!commands->pending_barrier.sType && !commands->acquire_barrier.image) return;
+    VkImageMemoryBarrier2 images[9];
+    uint32 image_count = 0;
+    if (commands->acquire_barrier.image) images[image_count++] = commands->acquire_barrier;
+    for (uint32 i = 0; i < commands->pending_initialization_count; ++i) images[image_count++] = commands->pending_initializations[i];
+    if (!commands->pending_barrier.sType && image_count == 0) return;
     const VkDependencyInfo dependency{
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         .memoryBarrierCount = commands->pending_barrier.sType ? 1u : 0u,
         .pMemoryBarriers = &commands->pending_barrier,
-        .imageMemoryBarrierCount = commands->acquire_barrier.image ? 1u : 0u,
-        .pImageMemoryBarriers = &commands->acquire_barrier,
+        .imageMemoryBarrierCount = image_count,
+        .pImageMemoryBarriers = images,
     };
     vkCmdPipelineBarrier2(commands->command_buffer, &dependency);
     commands->pending_barrier = {};
     commands->acquire_barrier = {};
+    commands->pending_initialization_count = 0;
 }
 
 void make_heap_bind_info(GpuRange heap, VkDeviceSize reserved_alignment, VkDeviceSize reserved_size, VkBindHeapInfoEXT& output) noexcept
@@ -3622,16 +3629,19 @@ void end_external_access(CommandBuffer* commands, Texture* texture) noexcept
     record_image_barriers(commands->command_buffer, {&image_barrier, 1});
 }
 
-void initialize_texture(CommandBuffer* commands, Texture* texture) noexcept
+void initialize_texture(CommandBuffer* commands, Texture* texture, Stage before, Access before_access, Stage after) noexcept
 {
     assert(commands && texture && commands->state == texture->state);
-    // Metadata initialization can access aliased storage and must follow the caller's memory dependency.
-    flush_barriers(commands);
+    const bool scoped = before != Stage::all_commands || after != Stage::all_commands;
+    // Metadata initialization can access aliased storage and must follow the caller's memory dependency. Unscoped, it follows the
+    // pending barriers and every earlier command; scoped, it carries its own dependency into the next flush, beside the pending barriers.
+    if (!scoped || commands->pending_initialization_count == 8) flush_barriers(commands);
     const VkImageMemoryBarrier2 image_barrier{
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        // Join the caller's dependency without making unrelated image writes available again.
-        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        // Unscoped: join the caller's dependency without making unrelated image writes available again.
+        .srcStageMask = to_vk(before),
+        .srcAccessMask = to_vk(before_access, commands->state->descriptor_heap),
+        .dstStageMask = to_vk(after),
         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -3644,7 +3654,8 @@ void initialize_texture(CommandBuffer* commands, Texture* texture) noexcept
             .layerCount = VK_REMAINING_ARRAY_LAYERS,
         },
     };
-    record_image_barriers(commands->command_buffer, {&image_barrier, 1});
+    if (scoped) commands->pending_initializations[commands->pending_initialization_count++] = image_barrier;
+    else record_image_barriers(commands->command_buffer, {&image_barrier, 1});
 }
 
 RenderView* create_render_view(Texture* texture, const RenderViewDesc& desc) noexcept
@@ -4602,6 +4613,7 @@ CommandBuffer* begin_commands(CommandPool* pool) noexcept
     commands->timestamp_count = 0;
     commands->pending_barrier = {};
     commands->acquire_barrier = {};
+    commands->pending_initialization_count = 0;
     commands->submitted = false;
     commands->has_epilogue = false;
     commands->texture_descriptors = nullptr;

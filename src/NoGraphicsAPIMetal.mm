@@ -1012,7 +1012,7 @@ void destroy_texture(Texture* texture) noexcept
     }
 }
 
-void initialize_texture(CommandBuffer* commands, Texture* texture) noexcept
+void initialize_texture(CommandBuffer* commands, Texture* texture, Stage, Access, Stage) noexcept
 {
     assert(commands && texture && commands->device == texture->device && commands->recording && !commands->render);
     (void)commands;

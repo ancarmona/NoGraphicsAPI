@@ -237,7 +237,9 @@ efficient rather than merely legal.
 
 The backend privately handles the two unavoidable cases:
 
-- `initialize_texture()` transitions a newly created or reused image from `UNDEFINED` to `GENERAL`;
+- `initialize_texture()` transitions a newly created or reused image from `UNDEFINED` to `GENERAL`; scoped by the caller's before and
+  after stages, the transition joins the next flushed barrier instead of waiting for every earlier command (an alias handoff that keeps
+  unrelated passes overlapping);
 - swapchain images transition between `GENERAL` and `PRESENT_SRC_KHR` around presentation.
 
 Resource-free barriers do not imply automatic synchronization. Applications still issue a barrier

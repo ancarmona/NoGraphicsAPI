@@ -14,10 +14,14 @@ void record_alias(CommandBuffer* commands, Texture* const* textures, RenderView*
 {
     const uint32 mode = pass & 1u;
     const bool alternate = (pass & 2u) != 0;
-    // Each readback already makes color writes available. The narrow handoff orders its final transfer reads before initialization.
-    if (pass & 2u) barrier(commands, Stage::all_commands, Access::color_write, Stage::all_commands, Access::color_write);
-    else barrier(commands, Stage::transfer, Access::none, Stage::color_output, Access::color_write);
-    initialize_texture(commands, textures[mode]);
+    // Each readback already makes color writes available. The narrow handoff orders its final transfer reads before initialization; its
+    // scoped initialization carries that dependency itself, batched with the next flush
+    if (pass & 2u)
+    {
+        barrier(commands, Stage::all_commands, Access::color_write, Stage::all_commands, Access::color_write);
+        initialize_texture(commands, textures[mode]);
+    }
+    else initialize_texture(commands, textures[mode], Stage::transfer, Access::none, Stage::color_output);
     begin_render_pass(commands, {.colors = {{.render_view = views[mode], .load = LoadOp::clear,
         .clear = mode ? ClearColor{.x = alternate ? 0.5f : 2.5f, .y = alternate ? 1.0f : 12.5f, .z = 0.5f, .w = 1.0f}
                       : ClearColor{.x = alternate ? 0.0f : 1.0f, .y = alternate ? 1.0f : 0.0f, .z = 1.0f, .w = 1.0f}}}});
