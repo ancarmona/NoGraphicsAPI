@@ -2001,6 +2001,12 @@ void set_depth_stencil(CommandBuffer* commands, const DepthStencilState& state) 
     }
 }
 
+void set_compute_occupancy_priority(CommandBuffer* commands, float, float) noexcept
+{
+    assert(commands && commands->recording);
+    (void)commands;
+}
+
 void bind_pso(CommandBuffer* commands, const PSO* pso) noexcept
 {
     @autoreleasepool

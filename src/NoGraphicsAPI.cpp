@@ -808,6 +808,7 @@ struct Device
     // is its name's index here plus one; on a lost device the last checkpoints each queue reached are reported (the pass the GPU hung in)
     PFN_vkCmdSetCheckpointNV cmd_set_checkpoint = nullptr;
     PFN_vkGetQueueCheckpointDataNV get_checkpoint_data = nullptr;
+    PFN_vkCmdSetComputeOccupancyPriorityNV cmd_set_compute_occupancy_priority = nullptr;
     static constexpr uint32 checkpoint_name_capacity = 256;
     static constexpr uint32 checkpoint_name_bytes = 64;
     // Pools record concurrently: the names below checkpoint_name_count (published with a release store) are whole; a new name is
@@ -1729,9 +1730,10 @@ struct QueriedFeatures
     VkPhysicalDevicePresentTimingFeaturesEXT present_timing{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR acceleration_structure{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
     VkPhysicalDeviceRayQueryFeaturesKHR ray_query{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    VkPhysicalDeviceComputeOccupancyPriorityFeaturesNV compute_occupancy_priority{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_OCCUPANCY_PRIORITY_FEATURES_NV};
 
     explicit QueriedFeatures(bool presentation, bool include_unified_image_layouts, bool include_address_commands, bool native_heap, bool relative_present,
-                             bool include_ray_query = false)
+                             bool include_ray_query = false, bool include_compute_occupancy_priority = false)
     {
         core.pNext = &vulkan11;
         vulkan11.pNext = &vulkan12;
@@ -1760,6 +1762,11 @@ struct QueriedFeatures
             ray_query.pNext = mesh_shader.pNext;
             acceleration_structure.pNext = &ray_query;
             mesh_shader.pNext = &acceleration_structure;
+        }
+        if (include_compute_occupancy_priority)
+        {
+            compute_occupancy_priority.pNext = mesh_shader.pNext;
+            mesh_shader.pNext = &compute_occupancy_priority;
         }
     }
 };
@@ -1791,6 +1798,7 @@ struct Candidate
     bool pipeline_statistics = false; // pipelineStatisticsQuery
     bool sample_rate_shading = false; // Per-sample fragment shading (sampleRateShading), for shaders that read the sample index
     bool ray_query = false; // VK_KHR_acceleration_structure, VK_KHR_ray_query and VK_KHR_deferred_host_operations, with their features
+    bool compute_occupancy_priority = false; // VK_NV_compute_occupancy_priority
     VkPhysicalDeviceDescriptorHeapPropertiesEXT heap_properties{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_PROPERTIES_EXT};
     VkPhysicalDeviceDescriptorBufferPropertiesEXT descriptor_properties{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};
     VkPhysicalDeviceVulkan11Properties vulkan11_properties{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
@@ -1905,8 +1913,10 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
     const bool ray_query_extensions = has_name({extensions, extension_count}, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
                                       has_name({extensions, extension_count}, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
                                       has_name({extensions, extension_count}, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    const bool compute_occupancy_priority_extension = has_name({extensions, extension_count}, VK_NV_COMPUTE_OCCUPANCY_PRIORITY_EXTENSION_NAME);
     QueriedFeatures features(surface && (khr_swapchain_maintenance1 || ext_swapchain_maintenance1),
-                             unified_image_layouts_extension, address_commands_extension, native_heap, timing_extensions, ray_query_extensions);
+                             unified_image_layouts_extension, address_commands_extension, native_heap, timing_extensions, ray_query_extensions,
+                             compute_occupancy_priority_extension);
     vkGetPhysicalDeviceFeatures2(physical_device, &features.core);
     struct RequiredFeature { VkBool32 available; const char* name; };
     const RequiredFeature required_features[]{
@@ -1972,6 +1982,8 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
     // The shaders convert a 64-bit address into the structure (OpConvertUToAccelerationStructureKHR): 64-bit integers come with it
     result.ray_query = ray_query_extensions && features.acceleration_structure.accelerationStructure == VK_TRUE &&
                        features.ray_query.rayQuery == VK_TRUE && features.core.features.shaderInt64 == VK_TRUE;
+    result.compute_occupancy_priority = compute_occupancy_priority_extension &&
+                                        features.compute_occupancy_priority.computeOccupancyPriority == VK_TRUE;
 
     uint32 available_queue_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &available_queue_count, nullptr);
@@ -2369,10 +2381,12 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     }
 
     QueriedFeatures enabled_features(state->swapchain_maintenance, selected.unified_image_layouts, selected.address_commands,
-                                     state->descriptor_heap, selected.relative_present, selected.ray_query);
+                                     state->descriptor_heap, selected.relative_present, selected.ray_query,
+                                     selected.compute_occupancy_priority);
     enabled_features.present_timing.presentAtRelativeTime = selected.relative_present;
     enabled_features.acceleration_structure.accelerationStructure = VK_TRUE;
     enabled_features.ray_query.rayQuery = VK_TRUE;
+    enabled_features.compute_occupancy_priority.computeOccupancyPriority = selected.compute_occupancy_priority ? VK_TRUE : VK_FALSE;
     if (selected.ray_query || selected.buffer_int64_atomics) enabled_features.core.features.shaderInt64 = VK_TRUE;
     enabled_features.core.features.sampleRateShading = selected.sample_rate_shading;
     enabled_features.core.features.pipelineStatisticsQuery = selected.pipeline_statistics && desc.pipeline_statistics_query_count != 0;
@@ -2444,7 +2458,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         };
         first_queue += queue_counts[type];
     }
-    const char* enabled_device_extensions[20]{};
+    const char* enabled_device_extensions[24]{};
     uint32 enabled_device_extension_count = 0;
     // Calibrated timestamps, to put GPU timestamps on the CPU clock; optional
     const char* calibrated_extension = nullptr;
@@ -2482,6 +2496,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
         enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
     }
+    if (selected.compute_occupancy_priority)
+        enabled_device_extensions[enabled_device_extension_count++] = VK_NV_COMPUTE_OCCUPANCY_PRIORITY_EXTENSION_NAME;
 #if defined(_WIN32)
     if (presentation)
     {
@@ -2590,6 +2606,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             state->get_checkpoint_data = nullptr;
         }
     }
+    if (selected.compute_occupancy_priority)
+        state->cmd_set_compute_occupancy_priority = load_device_proc<PFN_vkCmdSetComputeOccupancyPriorityNV>(state->device, "vkCmdSetComputeOccupancyPriorityNV");
     if (debug_labels_available)
     {
         state->cmd_begin_label = load_instance_proc<PFN_vkCmdBeginDebugUtilsLabelEXT>(state->instance, "vkCmdBeginDebugUtilsLabelEXT");
@@ -2739,6 +2757,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         .pipeline_executable_statistics = state->pipeline_statistics,
         .serialize_submissions = state->serialize_submissions,
         .gpu_checkpoints = state->cmd_set_checkpoint != nullptr,
+        .compute_occupancy_priority = state->cmd_set_compute_occupancy_priority != nullptr,
     };
     if (presentation)
     {
@@ -5156,6 +5175,20 @@ void set_sampler_descriptor_heap(CommandBuffer* commands, SamplerDescriptorHeap*
     VkBindHeapInfoEXT bind_info{};
     make_heap_bind_info(gpu_range(heap->storage), properties.samplerDescriptorAlignment, properties.minSamplerHeapReservedRange, bind_info);
     commands->state->fn.cmd_bind_sampler_heap(commands->command_buffer, &bind_info);
+}
+
+void set_compute_occupancy_priority(CommandBuffer* commands, float priority, float throttling) noexcept
+{
+    assert(commands && commands->state);
+    if (!commands->state->cmd_set_compute_occupancy_priority || !(commands->queue_flags & VK_QUEUE_COMPUTE_BIT)) return;
+    const float clamped_priority = priority < 0.0f ? 0.0f : (priority > 1.0f ? 1.0f : priority);
+    const float clamped_throttling = throttling < 0.0f ? 0.0f : (throttling > 1.0f ? 1.0f : throttling);
+    const VkComputeOccupancyPriorityParametersNV parameters{
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_OCCUPANCY_PRIORITY_PARAMETERS_NV,
+        .occupancyPriority = clamped_priority,
+        .occupancyThrottling = clamped_throttling,
+    };
+    commands->state->cmd_set_compute_occupancy_priority(commands->command_buffer, &parameters);
 }
 
 void set_viewport(CommandBuffer* commands, const Viewport& viewport) noexcept

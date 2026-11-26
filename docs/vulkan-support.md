@@ -37,6 +37,7 @@ conventional feature checked by device creation.
 | Core Vulkan dynamic state | Command-set viewport, scissor, and exposed depth/stencil state. |
 | Timeline semaphores | Application-visible completion points and cross-queue waits; private swapchain retirement. |
 | 64-bit buffer atomics (optional) | `shaderBufferInt64Atomics` with `shaderInt64` is enabled when available: `InterlockedMax` and friends on 64-bit storage values, as a software rasterizer's depth-and-ID word needs. |
+| `VK_NV_compute_occupancy_priority` (optional) | Enabled when advertised with `computeOccupancyPriority`: `DeviceCaps::compute_occupancy_priority` reports support and `set_compute_occupancy_priority` sets compute occupancy priority and throttling in `[0, 1]`. Ignored elsewhere. |
 | 64-bit timestamps (optional) | Supported queues capture GPU markers; `read_timestamps(pool)` retrieves them into CPU memory after submission completion. |
 | Shader and layout features | Scalar layout, float16, 16-bit storage access, draw parameters, and independent blending. |
 | Texture features | Compression is reported through `DeviceCaps`; exact format and usage support is queried with `supports_texture_format`. |

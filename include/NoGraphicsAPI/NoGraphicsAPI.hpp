@@ -522,6 +522,7 @@ struct DeviceCaps
     bool pipeline_executable_statistics = false;
     bool serialize_submissions = false;
     bool gpu_checkpoints = false;
+    bool compute_occupancy_priority = false;
 };
 
 enum class ColorSpace : uint32 { srgb, extended_srgb_linear };
@@ -952,6 +953,9 @@ void submit(Device* device, const SubmitDesc& desc, uint32 queue_index = 0) noex
 
 void set_texture_descriptor_heap(CommandBuffer* commands, TextureDescriptorHeap* heap) noexcept;
 void set_sampler_descriptor_heap(CommandBuffer* commands, SamplerDescriptorHeap* heap) noexcept;
+// Sets compute occupancy priority and throttling in [0, 1] for subsequent compute dispatches in this command buffer
+// (Vulkan: VK_NV_compute_occupancy_priority; ignored when DeviceCaps::compute_occupancy_priority is false).
+void set_compute_occupancy_priority(CommandBuffer* commands, float priority, float throttling = 0.0f) noexcept;
 
 // Initialize whole-texture metadata outside a render pass before first GPU use and before reuse after writes through an alias.
 // Texture aliasing uses overlapping placements in one TextureHeap; no creation flag is required.
