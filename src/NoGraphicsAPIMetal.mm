@@ -282,6 +282,11 @@ struct CommandBuffer
     bool render_continuation = false;
     bool acquired = false;
     const PSO* pso = nullptr;
+    // begin_debug_label's stack: each new encoder is labelled with it ("outer / inner"), which Instruments and GPU captures show
+    static constexpr uint32 max_label_depth = 8;
+    static constexpr uint32 max_label_length = 64;
+    char labels[max_label_depth][max_label_length] = {};
+    uint32 label_depth = 0;
 };
 
 struct DepthStateEntry
@@ -550,12 +555,31 @@ void flush_barriers(CommandBuffer* commands, id<MTL4CommandEncoder> encoder)
     commands->barriers_pending = false;
 }
 
+// The debug label stack as one string ("outer / inner"), or nil when empty
+NSString* debug_label(const CommandBuffer* commands)
+{
+    const uint32 depth = commands->label_depth < CommandBuffer::max_label_depth ? commands->label_depth : CommandBuffer::max_label_depth;
+    if (depth == 0) return nil;
+    char text[CommandBuffer::max_label_depth * (CommandBuffer::max_label_length + 3)] = {};
+    size_t used = 0;
+    for (uint32 i = 0; i < depth; ++i)
+    {
+        if (i) { memcpy(text + used, " / ", 3); used += 3; }
+        const size_t length = strlen(commands->labels[i]);
+        memcpy(text + used, commands->labels[i], length);
+        used += length;
+    }
+    text[used] = 0;
+    return [NSString stringWithUTF8String:text];
+}
+
 id<MTL4ComputeCommandEncoder> compute_encoder(CommandBuffer* commands)
 {
     assert(commands->recording && !commands->render);
     if (!commands->compute)
     {
         commands->compute = [[native_commands(commands) computeCommandEncoder] retain];
+        if (NSString* label = debug_label(commands)) commands->compute.label = label;
         memset(commands->compute_waits, 0, sizeof(commands->compute_waits));
         memset(commands->compute_visibility, 0, sizeof(commands->compute_visibility));
         flush_barriers(commands, commands->compute);
@@ -762,8 +786,21 @@ MemoryBudget get_memory_budget(const Device*) noexcept { return {}; }
 PipelineStats get_pipeline_stats(const Device*) noexcept { return {}; }
 VulkanHandles get_vulkan_handles(const Device*, uint32) noexcept { return {}; }
 bool get_calibrated_timestamps(Device*, CalibratedTimestamps& out) noexcept { out = {}; return false; }
-void begin_debug_label(CommandBuffer*, const char*) noexcept {}
-void end_debug_label(CommandBuffer*) noexcept {}
+void begin_debug_label(CommandBuffer* commands, const char* label) noexcept
+{
+    if (!commands || !label) return;
+    if (commands->label_depth < CommandBuffer::max_label_depth)
+    {
+        strncpy(commands->labels[commands->label_depth], label, CommandBuffer::max_label_length - 1);
+        commands->labels[commands->label_depth][CommandBuffer::max_label_length - 1] = 0;
+    }
+    commands->label_depth++;
+}
+
+void end_debug_label(CommandBuffer* commands) noexcept
+{
+    if (commands && commands->label_depth > 0) commands->label_depth--;
+}
 
 bool supports_texture_format(const Device* device, Format format, TextureUsage usage) noexcept
 {
@@ -1437,6 +1474,7 @@ CommandBuffer* begin_commands(CommandPool* pool) noexcept
         [context->arguments setAddress:0 atIndex:1];
         [context->arguments setAddress:0 atIndex:2];
         context->timestamp_count = 0;
+        context->label_depth = 0;
         context->barriers = {};
         context->barriers_pending = false;
         context->pso = nullptr;
@@ -1898,6 +1936,7 @@ void begin_render_pass(CommandBuffer* commands, const RenderingDesc& desc, Rende
                                           MTL4RenderEncoderOptionSuspending : MTL4RenderEncoderOptionNone;
         if ((static_cast<uint32>(flags) & static_cast<uint32>(RenderingFlags::resuming)) != 0) options |= MTL4RenderEncoderOptionResuming;
         commands->render = [[native_commands(commands) renderCommandEncoderWithDescriptor:commands->pass options:options] retain];
+        if (NSString* label = debug_label(commands)) commands->render.label = label;
         flush_barriers(commands, commands->render);
         [commands->render setArgumentTable:commands->arguments atStages:render_stages];
         [commands->render setFrontFacingWinding:MTLWindingCounterClockwise];
