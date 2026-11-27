@@ -190,6 +190,15 @@ if(NOT APPLE)
     add_test(NAME test_external_texture COMMAND test_external_texture)
     set_tests_properties(test_external_texture PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
+
+    # A native library's call: the extra extensions, a layer's native view, the heaps bound again after native commands
+    add_executable(test_native_commands native_commands_test.cpp ${queue_family_spv})
+    NoGraphicsAPI_disable_exceptions(test_native_commands)
+    target_link_libraries(test_native_commands PRIVATE NoGraphicsAPI::NoGraphicsAPI NoGraphicsAPIUtility::types Vulkan::Vulkan)
+    target_compile_definitions(test_native_commands PRIVATE NOGRAPHICSAPI_QUEUE_FAMILY_SPV="${queue_family_spv}")
+    add_test(NAME test_native_commands COMMAND test_native_commands)
+    set_tests_properties(test_native_commands PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
 endif()
 
 add_executable(test_texture_alias texture_alias_test.cpp)

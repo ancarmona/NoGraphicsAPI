@@ -572,6 +572,10 @@ struct DeviceDesc
     // Vulkan only. NVIDIA's diagnostic checkpoints (VK_NV_device_diagnostic_checkpoints) when the driver has them: each debug
     // label's begin sets one, and a lost device reports the last one each queue reached. On by default.
     bool gpu_checkpoints = true;
+    // Vulkan only. The instance and device extensions a native library needs (docs/native-commands.md), up to 8 of each, enabled
+    // with the library's own and passed to vulkan_create_hooks too. One the driver lacks fails create_device (Error::unsupported).
+    Span<const char* const> extra_instance_extensions = {};
+    Span<const char* const> extra_device_extensions = {};
 };
 
 // The native objects of a Vulkan device, for interop (OpenXR's XrGraphicsBindingVulkan2KHR). Null on Metal.
@@ -582,6 +586,17 @@ struct VulkanHandles
     void* device = nullptr;          // VkDevice
     uint32 queue_family_index = 0;
     uint32 queue_index = 0;          // Within its family.
+};
+
+// Vulkan only: a texture's native image and a 2D view of one mip and one array layer, for a native library's call
+// (docs/native-commands.md). Empty on Metal.
+struct NativeTextureView
+{
+    void* image = nullptr; // VkImage
+    void* view = nullptr;  // VkImageView
+    uint32 format = 0;     // VkFormat
+    uint32 width = 0;      // At the view's mip.
+    uint32 height = 0;
 };
 
 struct DeviceInit
@@ -917,6 +932,10 @@ void destroy_texture(Texture* texture) noexcept;
 // library keeps every texture in one layout; begin_external_access moves the image into it before its first use in a command
 // buffer, and end_external_access hands it back in the layout an OpenXR runtime expects.
 [[nodiscard]] Texture* create_external_texture(Device* device, const TextureDesc& desc, void* native_image) noexcept;
+// Vulkan only: a 2D VkImageView of a 2D or 2D-array texture's desc.base_mip and desc.base_layer (its mip_count and layer_count are
+// ignored) in desc's format and aspect, with every usage of the texture. The view must not outlive the texture.
+[[nodiscard]] NativeTextureView create_native_texture_view(Texture* texture, const TextureDescriptorDesc& desc = {}) noexcept;
+void destroy_native_texture_view(Device* device, const NativeTextureView& view) noexcept;
 // Requires the texture's matching color or depth/stencil attachment usage; other texture usages do not apply to this view.
 [[nodiscard]] RenderView* create_render_view(Texture* texture, const RenderViewDesc& desc = {}) noexcept;
 void destroy_render_view(RenderView* render_view) noexcept;
@@ -972,6 +991,13 @@ void begin_external_access(CommandBuffer* commands, Texture* texture) noexcept;
 // Its end: after every earlier command of the queue, the image goes to the color attachment layout (the depth-stencil attachment
 // layout for a depth format), the layout OpenXR requires at xrReleaseSwapchainImage. Record nothing on the texture after it.
 void end_external_access(CommandBuffer* commands, Texture* texture) noexcept;
+// Vulkan only: native commands (a native library's, such as NVIDIA NGX's evaluation) recorded between this library's, outside a
+// render pass (docs/native-commands.md). begin_native_commands records the pending barriers and returns the VkCommandBuffer (null
+// on Metal); order the native work against this library's with barrier() before it and after end. Every image stays in
+// VK_IMAGE_LAYOUT_GENERAL. end_native_commands binds the texture and sampler descriptor heaps again (native descriptor-set state
+// invalidates them); the next draw or dispatch needs its bind_pso.
+[[nodiscard]] void* begin_native_commands(CommandBuffer* commands) noexcept;
+void end_native_commands(CommandBuffer* commands) noexcept;
 
 // Command GPU ranges must lie within one GPU heap.
 void copy_memory(CommandBuffer* commands, GpuRange source, GpuRange destination) noexcept;

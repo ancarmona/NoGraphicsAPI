@@ -55,6 +55,7 @@ constexpr uint32 max_swapchain_images = 8;
 constexpr uint32 max_present_modes = 16;
 constexpr uint32 gpu_allocation_alignment = 16;
 constexpr uint32 max_surface_formats = 64;
+constexpr uint32 max_extra_extensions = 8; // DeviceDesc::extra_instance_extensions and extra_device_extensions, each
 constexpr uint32 format_count = static_cast<uint32>(Format::undefined);
 constexpr VkShaderStageFlags descriptor_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TASK_BIT_EXT |
     VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
@@ -195,6 +196,17 @@ bool has_name(Span<const VkExtensionProperties> values, const char* name, uint32
     return false;
 }
 
+// An extension already in a list being built (DeviceDesc's extra extensions are enabled once)
+bool has_string(Span<const char* const> values, const char* name)
+{
+    for (size_t index = 0; index < values.size; ++index)
+    {
+        if (strcmp(values.data[index], name) == 0)
+            return true;
+    }
+    return false;
+}
+
 #if !defined(NDEBUG)
 bool has_name(Span<const VkLayerProperties> values, const char* name)
 {
@@ -320,6 +332,19 @@ VkImageAspectFlags image_aspects(Format format) noexcept
     if (has_stencil_aspect(format)) result |= VK_IMAGE_ASPECT_STENCIL_BIT;
     if (result == 0) result = VK_IMAGE_ASPECT_COLOR_BIT;
     return result;
+}
+
+// The one aspect of a descriptor's or a native view (automatic: color, or depth before stencil)
+VkImageAspectFlags view_aspect(Format format, TextureAspect aspect) noexcept
+{
+    switch (aspect)
+    {
+    case TextureAspect::automatic: break;
+    case TextureAspect::color: return VK_IMAGE_ASPECT_COLOR_BIT;
+    case TextureAspect::depth: return VK_IMAGE_ASPECT_DEPTH_BIT;
+    case TextureAspect::stencil: return VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    return has_depth_aspect(format) ? VK_IMAGE_ASPECT_DEPTH_BIT : has_stencil_aspect(format) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 }
 
 VkImageType to_vk(TextureType type) noexcept
@@ -2237,7 +2262,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     const bool validation_available = has_name({layers, layer_count}, "VK_LAYER_KHRONOS_validation");
 #endif
 
-    const char* enabled_instance_extensions[7]{};
+    const char* enabled_instance_extensions[7 + max_extra_extensions]{};
     uint32 enabled_instance_extension_count = 0;
     const char* enabled_layers[1]{};
     uint32 enabled_layer_count = 0;
@@ -2259,6 +2284,26 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             enabled_instance_extensions[enabled_instance_extension_count++] = VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
     }
 #endif
+    // DeviceDesc::extra_instance_extensions: a native library's (docs/native-commands.md)
+    assert(desc.extra_instance_extensions.size <= max_extra_extensions);
+    {
+        const char* missing_extensions[max_extra_extensions]{};
+        uint32 missing_extension_count = 0;
+        for (size_t index = 0; index < desc.extra_instance_extensions.size; ++index)
+        {
+            const char* name = desc.extra_instance_extensions.data[index];
+            if (!has_name({instance_extensions, instance_extension_count}, name))
+                missing_extensions[missing_extension_count++] = name;
+            else if (!has_string({enabled_instance_extensions, enabled_instance_extension_count}, name))
+                enabled_instance_extensions[enabled_instance_extension_count++] = name;
+        }
+        if (missing_extension_count)
+        {
+            char message[1024] = "Cannot enable the native library's extensions.";
+            append_capability_diagnostic(message, "Vulkan instance", {missing_extensions, missing_extension_count});
+            return fail_device_creation(state, Error::unsupported, message);
+        }
+    }
 
     const VkApplicationInfo app_info{
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -2458,18 +2503,27 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         };
         first_queue += queue_counts[type];
     }
-    const char* enabled_device_extensions[24]{};
+    const char* enabled_device_extensions[24 + max_extra_extensions]{};
     uint32 enabled_device_extension_count = 0;
     // Calibrated timestamps, to put GPU timestamps on the CPU clock; optional
     const char* calibrated_extension = nullptr;
     bool checkpoints_extension = false;
     bool diagnostics_config_extension = false; // DeviceDesc::gpu_crash_dumps
+    // DeviceDesc::extra_device_extensions: a native library's (docs/native-commands.md)
+    assert(desc.extra_device_extensions.size <= max_extra_extensions);
+    const char* missing_device_extensions[max_extra_extensions]{};
+    uint32 missing_device_extension_count = 0;
     {
         uint32 count = 0;
         vkEnumerateDeviceExtensionProperties(state->physical_device, nullptr, &count, nullptr);
         VkExtensionProperties* properties = static_cast<VkExtensionProperties*>(malloc(sizeof(VkExtensionProperties) * (count ? count : 1)));
         if (properties && vkEnumerateDeviceExtensionProperties(state->physical_device, nullptr, &count, properties) == VK_SUCCESS)
         {
+            for (size_t index = 0; index < desc.extra_device_extensions.size; ++index)
+            {
+                if (!has_name({properties, count}, desc.extra_device_extensions.data[index]))
+                    missing_device_extensions[missing_device_extension_count++] = desc.extra_device_extensions.data[index];
+            }
             checkpoints_extension = has_name({properties, count}, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
             diagnostics_config_extension = desc.gpu_crash_dumps && has_name({properties, count}, VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME);
             if (has_name({properties, count}, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
@@ -2533,6 +2587,21 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     // GPU crash dumps (DeviceDesc::gpu_crash_dumps, the application's Aftermath on): the driver's data for them
     if (diagnostics_config_extension)
         enabled_device_extensions[enabled_device_extension_count++] = VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME;
+    if (missing_device_extension_count)
+    {
+        delete[] queue_priorities;
+        char message[1024] = "Cannot enable the native library's extensions.";
+        append_capability_diagnostic(message, "Vulkan device", {missing_device_extensions, missing_device_extension_count});
+        return fail_device_creation(state, Error::unsupported, message);
+    }
+    for (size_t index = 0; index < desc.extra_device_extensions.size; ++index)
+    {
+        const char* name = desc.extra_device_extensions.data[index];
+        if (!has_string({enabled_device_extensions, enabled_device_extension_count}, name))
+            enabled_device_extensions[enabled_device_extension_count++] = name;
+        // Promoted to Vulkan 1.4: the extension needs its core feature on too (VUID-VkDeviceCreateInfo-ppEnabledExtensionNames-10858)
+        if (strcmp(name, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) == 0) enabled_features.vulkan14.pushDescriptor = VK_TRUE;
+    }
     const VkDeviceDiagnosticsConfigCreateInfoNV diagnostics_config{
         .sType = VK_STRUCTURE_TYPE_DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV,
         .pNext = state->pipeline_statistics ? static_cast<const void*>(&executable_features) : static_cast<const void*>(&enabled_features.core),
@@ -3648,6 +3717,42 @@ void end_external_access(CommandBuffer* commands, Texture* texture) noexcept
     record_image_barriers(commands->command_buffer, {&image_barrier, 1});
 }
 
+NativeTextureView create_native_texture_view(Texture* texture, const TextureDescriptorDesc& desc) noexcept
+{
+    assert(texture && (texture->type == TextureType::two_d || texture->type == TextureType::two_d_array) && desc.base_layer < texture->layer_count);
+    const VkFormat format = to_vk(desc.format == Format::undefined ? texture->format : desc.format);
+    const VkImageViewCreateInfo view_info{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = texture->image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = format,
+        .subresourceRange = {
+            .aspectMask = view_aspect(texture->format, desc.aspect),
+            .baseMipLevel = desc.base_mip,
+            .levelCount = 1,
+            .baseArrayLayer = desc.base_layer,
+            .layerCount = 1,
+        },
+    };
+    VkImageView view = VK_NULL_HANDLE;
+    require_vk(vkCreateImageView(texture->state->device, &view_info, nullptr, &view), "vkCreateImageView (native)");
+    const uint32 width = texture->width >> desc.base_mip;
+    const uint32 height = texture->height >> desc.base_mip;
+    return {
+        .image = texture->image,
+        .view = view,
+        .format = static_cast<uint32>(format),
+        .width = width ? width : 1,
+        .height = height ? height : 1,
+    };
+}
+
+void destroy_native_texture_view(Device* device, const NativeTextureView& view) noexcept
+{
+    assert(device);
+    vkDestroyImageView(device->device, static_cast<VkImageView>(view.view), nullptr);
+}
+
 void initialize_texture(CommandBuffer* commands, Texture* texture, Stage before, Access before_access, Stage after) noexcept
 {
     assert(commands && texture && commands->state == texture->state);
@@ -3897,17 +4002,7 @@ void write_texture_descriptor(TextureDescriptorHeap* heap, uint32 index, const T
     const VkImageUsageFlags descriptor_usage = static_cast<VkImageUsageFlags>(
         type == TextureDescriptorType::sampled ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_STORAGE_BIT);
 
-    VkImageAspectFlags descriptor_aspect = 0;
-    switch (desc.aspect)
-    {
-    case TextureAspect::automatic:
-        descriptor_aspect = has_depth_aspect(texture->format) ? VK_IMAGE_ASPECT_DEPTH_BIT :
-                            has_stencil_aspect(texture->format) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-        break;
-    case TextureAspect::color: descriptor_aspect = VK_IMAGE_ASPECT_COLOR_BIT; break;
-    case TextureAspect::depth: descriptor_aspect = VK_IMAGE_ASPECT_DEPTH_BIT; break;
-    case TextureAspect::stencil: descriptor_aspect = VK_IMAGE_ASPECT_STENCIL_BIT; break;
-    }
+    const VkImageAspectFlags descriptor_aspect = view_aspect(texture->format, desc.aspect);
     const VkImageViewUsageCreateInfo view_usage{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
         .usage = descriptor_usage,
@@ -5144,9 +5239,9 @@ void bind_descriptor_buffers(CommandBuffer& commands) noexcept
 void set_texture_descriptor_heap(CommandBuffer* commands, TextureDescriptorHeap* heap) noexcept
 {
     assert(commands && heap && commands->state == heap->state);
+    commands->texture_descriptors = heap; // end_native_commands binds it again
     if (!commands->state->descriptor_heap)
     {
-        commands->texture_descriptors = heap;
         bind_descriptor_buffers(*commands);
         return;
     }
@@ -5165,9 +5260,9 @@ void set_texture_descriptor_heap(CommandBuffer* commands, TextureDescriptorHeap*
 void set_sampler_descriptor_heap(CommandBuffer* commands, SamplerDescriptorHeap* heap) noexcept
 {
     assert(commands && heap && commands->state == heap->state);
+    commands->sampler_descriptors = heap; // end_native_commands binds it again
     if (!commands->state->descriptor_heap)
     {
-        commands->sampler_descriptors = heap;
         bind_descriptor_buffers(*commands);
         return;
     }
@@ -5175,6 +5270,26 @@ void set_sampler_descriptor_heap(CommandBuffer* commands, SamplerDescriptorHeap*
     VkBindHeapInfoEXT bind_info{};
     make_heap_bind_info(gpu_range(heap->storage), properties.samplerDescriptorAlignment, properties.minSamplerHeapReservedRange, bind_info);
     commands->state->fn.cmd_bind_sampler_heap(commands->command_buffer, &bind_info);
+}
+
+void* begin_native_commands(CommandBuffer* commands) noexcept
+{
+    assert(commands);
+    flush_barriers(commands);
+    return commands->command_buffer;
+}
+
+void end_native_commands(CommandBuffer* commands) noexcept
+{
+    assert(commands);
+    // Native descriptor-set state invalidates the descriptor heaps (VK_EXT_descriptor_heap) and the descriptor buffers' offsets
+    if (!commands->state->descriptor_heap)
+    {
+        if (commands->texture_descriptors || commands->sampler_descriptors) bind_descriptor_buffers(*commands);
+        return;
+    }
+    if (commands->texture_descriptors) set_texture_descriptor_heap(commands, commands->texture_descriptors);
+    if (commands->sampler_descriptors) set_sampler_descriptor_heap(commands, commands->sampler_descriptors);
 }
 
 void set_compute_occupancy_priority(CommandBuffer* commands, float priority, float throttling) noexcept

@@ -1066,6 +1066,12 @@ Texture* create_external_texture(Device*, const TextureDesc&, void*) noexcept
 void begin_external_access(CommandBuffer*, Texture*) noexcept {}
 void end_external_access(CommandBuffer*, Texture*) noexcept {}
 
+// Native commands and views (a native Vulkan library's call) are a Vulkan feature
+NativeTextureView create_native_texture_view(Texture*, const TextureDescriptorDesc&) noexcept { return {}; }
+void destroy_native_texture_view(Device*, const NativeTextureView&) noexcept {}
+void* begin_native_commands(CommandBuffer*) noexcept { return nullptr; }
+void end_native_commands(CommandBuffer*) noexcept {}
+
 RenderView* create_render_view(Texture* texture, const RenderViewDesc& desc) noexcept
 {
     @autoreleasepool
