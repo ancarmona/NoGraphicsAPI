@@ -12,9 +12,10 @@
 // - DeviceDesc::extra_instance_extensions and extra_device_extensions reach the create infos once each (a name the library enables
 //   already, or one given twice, is not repeated); an extension the driver lacks fails create_device with Error::unsupported.
 // - create_native_texture_view: a 2D view of one layer of a 2-layer array, at the texture's size and format.
-// - begin_native_commands / end_native_commands: native commands clear the source image and bind a native descriptor set (which
-//   invalidates the descriptor heaps); after end_native_commands, a dispatch reads the cleared source and writes the destination
-//   through the heap, and the copies read back what it wrote.
+// - begin_native_commands / end_native_commands: native commands clear the source image, bind a native descriptor set (which
+//   invalidates the descriptor heaps) and dispatch a classic-set pipeline that writes a layer's native view; after
+//   end_native_commands, a dispatch reads the cleared source and writes the destination through the heap, and the copies read back
+//   what both wrote.
 namespace
 {
 constexpr int skipped = 77;
@@ -101,7 +102,7 @@ int main()
         .type = gpu::TextureType::two_d_array,
         .extent = {.x = 8, .y = 4, .z = 1},
         .layer_count = 2,
-        .usage = gpu::TextureUsage::storage,
+        .usage = gpu::TextureUsage::storage | gpu::TextureUsage::transfer_source,
     };
     const gpu::SizeAlign placements[] = {gpu::get_texture_size_align(device, source_desc), gpu::get_texture_size_align(device, destination_desc),
                                          gpu::get_texture_size_align(device, layers_desc)};
@@ -119,7 +120,7 @@ int main()
     gpu::TextureDescriptorHeap* descriptors = gpu::create_texture_descriptor_heap(device, 2);
     const gpu::GpuHeap upload = gpu::create_gpu_heap(device, slot_bytes + sizeof(QueueFamilyRoot));
     const gpu::GpuHeap data = gpu::create_gpu_heap(device, 2 * slot_bytes, gpu::MemoryType::gpu_only);
-    const gpu::GpuHeap readback = gpu::create_gpu_heap(device, 2 * slot_bytes, gpu::MemoryType::readback);
+    const gpu::GpuHeap readback = gpu::create_gpu_heap(device, 3 * slot_bytes, gpu::MemoryType::readback);
     gpu::TimelineSemaphore* timeline = gpu::create_timeline_semaphore(device);
     gpu::CommandPool* pool = gpu::create_command_pool(device);
     if (!pso || !source || !destination || !layers || !descriptors || !timeline || !pool)
@@ -160,6 +161,23 @@ int main()
     const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 1,
                                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &image_info};
     vkUpdateDescriptorSets(vk_device, 1, &write, 0, nullptr);
+    // The native library's own pipeline: a classic-set compute shader writing the layer view
+    gpu::Span<byte> classic_code = read_shader(NOGRAPHICSAPI_NATIVE_CLASSIC_SPV);
+    if (!classic_code.data)
+        return fail("the native classic shader");
+    const VkShaderModuleCreateInfo module_info{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = classic_code.size,
+                                               .pCode = reinterpret_cast<const uint32*>(classic_code.data)};
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkPipeline classic_pipeline = VK_NULL_HANDLE;
+    const bool module_made = vkCreateShaderModule(vk_device, &module_info, nullptr, &module) == VK_SUCCESS;
+    free(classic_code.data);
+    const VkComputePipelineCreateInfo pipeline_info{
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main"},
+        .layout = pipeline_layout,
+    };
+    if (!module_made || vkCreateComputePipelines(vk_device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &classic_pipeline) != VK_SUCCESS)
+        return fail("the native classic pipeline");
 
     for (uint32 index = 0; index < data_bytes / 4; ++index) reinterpret_cast<uint32*>(upload.range.cpu)[index] = index;
     *reinterpret_cast<QueueFamilyRoot*>(upload.range.cpu + slot_bytes) = {
@@ -183,6 +201,8 @@ int main()
     const VkImageSubresourceRange range{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
     vkCmdClearColorImage(native, static_cast<VkImage>(source_view.image), VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
     vkCmdBindDescriptorSets(native, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
+    vkCmdBindPipeline(native, VK_PIPELINE_BIND_POINT_COMPUTE, classic_pipeline);
+    vkCmdDispatch(native, 1, 1, 1);
     gpu::end_native_commands(commands);
     gpu::barrier(commands, gpu::Stage::transfer, gpu::Access::transfer_write, gpu::Stage::compute, gpu::Access::shader_read);
     gpu::bind_pso(commands, pso);
@@ -190,6 +210,7 @@ int main()
     gpu::barrier(commands, gpu::Stage::compute, gpu::Access::shader_write, gpu::Stage::transfer, gpu::Access::transfer_read);
     gpu::copy_memory(commands, {.gpu = data.range.gpu + slot_bytes, .size = data_bytes}, {.gpu = readback.range.gpu, .size = data_bytes});
     gpu::copy_texture_to_memory(commands, destination, {.gpu = readback.range.gpu + slot_bytes, .size = data_bytes});
+    gpu::copy_texture_to_memory(commands, layers, {.gpu = readback.range.gpu + 2 * slot_bytes, .size = 8 * 4 * 4}, {.base_slice = 1, .slice_count = 1});
     gpu::barrier(commands, gpu::Stage::transfer, gpu::Access::transfer_write, gpu::Stage::host, gpu::Access::host_read);
     gpu::end_commands(commands);
     gpu::submit(device, {.commands = {commands}, .completion = {.semaphore = timeline, .value = 1}});
@@ -209,8 +230,21 @@ int main()
             break;
         }
     }
+    // The native pipeline's writes through its classic set, in the layer view's layer: (0.2, 0.4, 0.6, 1) as UNORM8
+    for (uint32 index = 0; index < 8 * 4 && result == 0; ++index)
+    {
+        const uint8* pixel = readback.range.cpu + 2 * slot_bytes + index * 4;
+        if (pixel[0] != 51 || pixel[1] != 102 || pixel[2] != 153 || pixel[3] != 255)
+        {
+            fprintf(stderr, "native commands: the classic pipeline's texel %u = (%u, %u, %u, %u), expected (51, 102, 153, 255)\n", index, pixel[0],
+                    pixel[1], pixel[2], pixel[3]);
+            result = 1;
+        }
+    }
 
     gpu::wait_idle(device);
+    vkDestroyPipeline(vk_device, classic_pipeline, nullptr);
+    vkDestroyShaderModule(vk_device, module, nullptr);
     vkDestroyDescriptorPool(vk_device, descriptor_pool, nullptr);
     vkDestroyPipelineLayout(vk_device, pipeline_layout, nullptr);
     vkDestroyDescriptorSetLayout(vk_device, set_layout, nullptr);

@@ -576,6 +576,10 @@ struct DeviceDesc
     // with the library's own and passed to vulkan_create_hooks too. One the driver lacks fails create_device (Error::unsupported).
     Span<const char* const> extra_instance_extensions = {};
     Span<const char* const> extra_device_extensions = {};
+    // Vulkan only, for tests: the descriptor-buffer fallback on a device that has VK_EXT_descriptor_heap (as the compile-time
+    // NOGRAPHICSAPI_TEST_DESCRIPTOR_BUFFER does for a whole build), to compare a native library's behaviour under both models
+    // (docs/native-commands.md). Shaders compiled for the heap only do not run on such a device.
+    bool test_descriptor_buffer = false;
 };
 
 // The native objects of a Vulkan device, for interop (OpenXR's XrGraphicsBindingVulkan2KHR). Null on Metal.
@@ -994,8 +998,9 @@ void end_external_access(CommandBuffer* commands, Texture* texture) noexcept;
 // Vulkan only: native commands (a native library's, such as NVIDIA NGX's evaluation) recorded between this library's, outside a
 // render pass (docs/native-commands.md). begin_native_commands records the pending barriers and returns the VkCommandBuffer (null
 // on Metal); order the native work against this library's with barrier() before it and after end. Every image stays in
-// VK_IMAGE_LAYOUT_GENERAL. end_native_commands binds the texture and sampler descriptor heaps again (native descriptor-set state
-// invalidates them); the next draw or dispatch needs its bind_pso.
+// VK_IMAGE_LAYOUT_GENERAL. On a descriptor heap device, begin_native_commands first binds an empty classic descriptor set (the heaps
+// unbound: the command buffer in the model a native library expects; its first call on a device makes that set, not concurrently).
+// end_native_commands binds the texture and sampler descriptor heaps again; the next draw or dispatch needs its bind_pso.
 [[nodiscard]] void* begin_native_commands(CommandBuffer* commands) noexcept;
 void end_native_commands(CommandBuffer* commands) noexcept;
 

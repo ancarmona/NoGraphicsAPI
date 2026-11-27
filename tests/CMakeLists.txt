@@ -191,11 +191,20 @@ if(NOT APPLE)
     set_tests_properties(test_external_texture PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
 
-    # A native library's call: the extra extensions, a layer's native view, the heaps bound again after native commands
-    add_executable(test_native_commands native_commands_test.cpp ${queue_family_spv})
+    # A native library's call: the extra extensions, a layer's native view, a classic-set pipeline's dispatch, the heaps bound again
+    # after native commands. The native pipeline's SPIR-V: plain slangc (classic descriptor sets, not the library's root ABI)
+    set(native_classic_spv ${CMAKE_CURRENT_BINARY_DIR}/shaders/native_classic.comp.spv)
+    add_custom_command(OUTPUT ${native_classic_spv}
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+        COMMAND "${NOGRAPHICSAPI_SLANGC}" "${CMAKE_CURRENT_SOURCE_DIR}/native_classic.slang" -target spirv -entry computeMain -stage compute
+            -o "${native_classic_spv}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/native_classic.slang" VERBATIM
+        COMMENT "Compiling the native library's classic-set compute shader")
+    add_executable(test_native_commands native_commands_test.cpp ${queue_family_spv} ${native_classic_spv})
     NoGraphicsAPI_disable_exceptions(test_native_commands)
     target_link_libraries(test_native_commands PRIVATE NoGraphicsAPI::NoGraphicsAPI NoGraphicsAPIUtility::types Vulkan::Vulkan)
-    target_compile_definitions(test_native_commands PRIVATE NOGRAPHICSAPI_QUEUE_FAMILY_SPV="${queue_family_spv}")
+    target_compile_definitions(test_native_commands PRIVATE NOGRAPHICSAPI_QUEUE_FAMILY_SPV="${queue_family_spv}"
+        NOGRAPHICSAPI_NATIVE_CLASSIC_SPV="${native_classic_spv}")
     add_test(NAME test_native_commands COMMAND test_native_commands)
     set_tests_properties(test_native_commands PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")

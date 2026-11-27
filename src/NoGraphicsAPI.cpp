@@ -811,6 +811,12 @@ struct Device
     VkDeviceSize descriptor_offsets[3]{};
     uint32 descriptor_counts[3]{};
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    // begin_native_commands on a descriptor heap device: an empty classic descriptor set it binds, so a native library starts in the
+    // classic model (made at the first native commands)
+    VkDescriptorSetLayout native_set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout native_pipeline_layout = VK_NULL_HANDLE;
+    VkDescriptorPool native_pool = VK_NULL_HANDLE;
+    VkDescriptorSet native_set = VK_NULL_HANDLE;
     bool descriptor_heap = false;
     bool swapchain_maintenance = false;
     PFN_vkGetSwapchainTimeDomainPropertiesEXT get_time_domains = nullptr;
@@ -1276,6 +1282,9 @@ Device::~Device()
         destroy_present_context(present_contexts[index]);
     }
     if (device && pipeline_layout) vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
+    if (device && native_pool) vkDestroyDescriptorPool(device, native_pool, nullptr);
+    if (device && native_pipeline_layout) vkDestroyPipelineLayout(device, native_pipeline_layout, nullptr);
+    if (device && native_set_layout) vkDestroyDescriptorSetLayout(device, native_set_layout, nullptr);
     for (VkDescriptorSetLayout layout : descriptor_layouts)
         if (device && layout) vkDestroyDescriptorSetLayout(device, layout, nullptr);
     if (device) vkDestroyDevice(device, nullptr);
@@ -1862,7 +1871,7 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
         VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
     const bool heap_extension = has_name({extensions, extension_count}, VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
     const bool untyped_extension = has_name({extensions, extension_count}, VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME);
-    bool native_heap = heap_extension && untyped_extension;
+    bool native_heap = heap_extension && untyped_extension && !desc.test_descriptor_buffer;
 #if defined(NOGRAPHICSAPI_TEST_DESCRIPTOR_BUFFER)
     native_heap = false;
 #endif
@@ -5276,6 +5285,32 @@ void* begin_native_commands(CommandBuffer* commands) noexcept
 {
     assert(commands);
     flush_barriers(commands);
+    Device& device = *commands->state;
+    // On a descriptor heap device, an empty classic set bound first: the heaps unbound, the command buffer in the classic model, as a
+    // native library made for it (NGX: its image view handles) expects
+    if (device.descriptor_heap)
+    {
+        if (!device.native_set)
+        {
+            const VkDescriptorSetLayoutCreateInfo layout_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            require_vk(vkCreateDescriptorSetLayout(device.device, &layout_info, nullptr, &device.native_set_layout), "vkCreateDescriptorSetLayout (native)");
+            const VkPipelineLayoutCreateInfo pipeline_info{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                                           .pSetLayouts = &device.native_set_layout};
+            require_vk(vkCreatePipelineLayout(device.device, &pipeline_info, nullptr, &device.native_pipeline_layout), "vkCreatePipelineLayout (native)");
+            const VkDescriptorPoolSize size{.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 1};
+            const VkDescriptorPoolCreateInfo pool_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1,
+                                                       .pPoolSizes = &size};
+            require_vk(vkCreateDescriptorPool(device.device, &pool_info, nullptr, &device.native_pool), "vkCreateDescriptorPool (native)");
+            const VkDescriptorSetAllocateInfo set_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = device.native_pool,
+                                                       .descriptorSetCount = 1, .pSetLayouts = &device.native_set_layout};
+            require_vk(vkAllocateDescriptorSets(device.device, &set_info, &device.native_set), "vkAllocateDescriptorSets (native)");
+        }
+        for (VkPipelineBindPoint point : {VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_BIND_POINT_COMPUTE})
+        {
+            if (!(commands->queue_flags & (point == VK_PIPELINE_BIND_POINT_GRAPHICS ? VK_QUEUE_GRAPHICS_BIT : VK_QUEUE_COMPUTE_BIT))) continue;
+            vkCmdBindDescriptorSets(commands->command_buffer, point, device.native_pipeline_layout, 0, 1, &device.native_set, 0, nullptr);
+        }
+    }
     return commands->command_buffer;
 }
 
